@@ -22,6 +22,7 @@ public sealed class MainForm : Form
     private readonly CheckBox _authBox;
     private readonly ListBox _mediaList;
     private readonly CheckBox _loopBox;
+    private readonly CheckBox _compatibleBox;
     private readonly ComboBox _orderBox;
     private readonly TextBox _endpointBox;
     private readonly TextBox _logBox;
@@ -59,7 +60,7 @@ public sealed class MainForm : Form
         _editorPanel = CreateEditorPanel(
             out _nameBox, out _manufacturerBox, out _modelBox, out _serialBox, out _firmwareBox,
             out _httpPort, out _rtspPort, out _userBox, out _passwordBox, out _authBox,
-            out _mediaList, out _loopBox, out _orderBox, out _endpointBox);
+            out _mediaList, out _loopBox, out _compatibleBox, out _orderBox, out _endpointBox);
 
         _logBox = new TextBox
         {
@@ -165,7 +166,7 @@ public sealed class MainForm : Form
     private Panel CreateEditorPanel(
         out TextBox nameBox, out TextBox manufacturerBox, out TextBox modelBox, out TextBox serialBox, out TextBox firmwareBox,
         out NumericUpDown httpPort, out NumericUpDown rtspPort, out TextBox userBox, out TextBox passwordBox, out CheckBox authBox,
-        out ListBox mediaList, out CheckBox loopBox, out ComboBox orderBox, out TextBox endpointBox)
+        out ListBox mediaList, out CheckBox loopBox, out CheckBox compatibleBox, out ComboBox orderBox, out TextBox endpointBox)
     {
         var panel = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
         var layout = new TableLayoutPanel
@@ -221,11 +222,22 @@ public sealed class MainForm : Form
         mediaGroup.Controls.Add(mediaLayout);
 
         loopBox = new CheckBox { Text = "循环推流", AutoSize = true, Checked = true };
+        compatibleBox = new CheckBox
+        {
+            Text = "兼容模式 (FFmpeg转码)",
+            AutoSize = true,
+            Checked = false
+        };
+        var compatibleTip = new ToolTip();
+        compatibleTip.SetToolTip(
+            compatibleBox,
+            "开启后用 FFmpeg 重编码为无 B 帧、短 GOP 的 H264，改善 Web/WASM 播放器花屏卡顿。需要本机安装 FFmpeg。");
         orderBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
         orderBox.Items.AddRange(new object[] { "顺序播放", "随机播放" });
         orderBox.SelectedIndex = 0;
         var playOptions = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(8, 4, 8, 0) };
         playOptions.Controls.Add(loopBox);
+        playOptions.Controls.Add(compatibleBox);
         playOptions.Controls.Add(new Label { Text = "播放顺序", AutoSize = true, Padding = new Padding(16, 6, 8, 0) });
         playOptions.Controls.Add(orderBox);
 
@@ -264,6 +276,7 @@ public sealed class MainForm : Form
         _rtspPort.ValueChanged += OnChanged;
         _authBox.CheckedChanged += OnChanged;
         _loopBox.CheckedChanged += OnChanged;
+        _compatibleBox.CheckedChanged += OnChanged;
         _orderBox.SelectedIndexChanged += OnChanged;
     }
 
@@ -327,6 +340,7 @@ public sealed class MainForm : Form
         _passwordBox.Text = config.Password;
         _authBox.Checked = config.EnableAuthentication;
         _loopBox.Checked = config.LoopPlayback;
+        _compatibleBox.Checked = config.CompatibleStreaming;
         _orderBox.SelectedIndex = config.PlayOrder == PlayOrder.Shuffle ? 1 : 0;
         _mediaList.Items.Clear();
         foreach (var file in config.MediaFiles)
@@ -363,6 +377,7 @@ public sealed class MainForm : Form
         config.Password = _passwordBox.Text;
         config.EnableAuthentication = _authBox.Checked;
         config.LoopPlayback = _loopBox.Checked;
+        config.CompatibleStreaming = _compatibleBox.Checked;
         config.PlayOrder = _orderBox.SelectedIndex == 1 ? PlayOrder.Shuffle : PlayOrder.Sequential;
         config.MediaFiles = _mediaList.Items.Cast<string>().ToList();
         _store.Save(_config);

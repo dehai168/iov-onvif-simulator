@@ -28,6 +28,11 @@ public sealed class SimulatorConfig
 
     public bool LoopPlayback { get; set; } = true;
 
+    /// <summary>
+    /// Re-encode with FFmpeg (no B-frames, short GOP) for picky Web/WASM players.
+    /// </summary>
+    public bool CompatibleStreaming { get; set; }
+
     public PlayOrder PlayOrder { get; set; } = PlayOrder.Sequential;
 
     public List<string> MediaFiles { get; set; } = [];
@@ -51,6 +56,7 @@ public sealed class SimulatorConfig
             Password = Password,
             EnableAuthentication = EnableAuthentication,
             LoopPlayback = LoopPlayback,
+            CompatibleStreaming = CompatibleStreaming,
             PlayOrder = PlayOrder,
             MediaFiles = [.. MediaFiles],
             MacAddress = MacAddress

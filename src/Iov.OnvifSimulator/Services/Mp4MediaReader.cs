@@ -8,7 +8,7 @@ namespace Iov.OnvifSimulator.Services;
 internal static class Mp4MediaReader
 {
     private const uint RtpClock = 90000;
-    private const double PacingLeadSeconds = 0.02;
+    private const double PacingLeadSeconds = 0.05;
     private const double DefaultFps = 25;
 
     public static bool IsMp4Family(string path)
@@ -78,8 +78,8 @@ internal static class Mp4MediaReader
     }
 
     /// <summary>
-    /// Plays at the real average frame rate (ffprobe / sample-table), not SPS DefaultSampleDuration
-    /// which is often wrong (e.g. reports 25fps while the file is ~20fps).
+    /// Plays MP4 using DTS for send pacing and PTS for RTP timestamps (B-frame safe),
+    /// and reinjects SPS/PPS before IDR access units for mid-stream / WASM recovery.
     /// </summary>
     public static async Task<uint> PlayAsync(
         string path,
@@ -104,20 +104,25 @@ internal static class Mp4MediaReader
         }
 
         var sttsFps = TrySttsFps(videoTrack, sourceTimescale);
-        // Probe FPS on a separate reader so the play cursor stays at the start.
         var tableFps = TryMeasureFpsFromFile(path, sourceTimescale);
         var probedFps = FfmpegLocator.TryProbeFrameRate(path);
         var fps = PickFrameRate(probedFps, tableFps, sttsFps);
         var frameSeconds = 1.0 / fps;
         var rtpStep = Math.Max(1.0, RtpClock / fps);
 
+        var parameterSets = videoTrack.GetContainerSamples()?.Select(static u => u.ToArray()).ToList() ?? [];
+        byte[]? sps = parameterSets.ElementAtOrDefault(0);
+        byte[]? pps = parameterSets.ElementAtOrDefault(1);
+
         log?.Invoke(
             $"MP4 推流帧率 {fps:0.####} fps " +
             $"(ffprobe={FormatFps(probedFps)}, sample表={FormatFps(tableFps)}, stts/SPS={FormatFps(sttsFps)}, timescale={sourceTimescale})");
 
         var clock = Stopwatch.StartNew();
-        long frameIndex = 0;
         long lastRtpPts = -1;
+        var fedAny = false;
+        var sawCompositionOffset = false;
+        var waitingForIdr = true;
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -128,13 +133,17 @@ internal static class Mp4MediaReader
             }
             catch (Exception ex) when (IsEndOfMedia(ex))
             {
-                // Some MP4s throw instead of returning null on the last sample.
                 break;
             }
 
             if (sample == null)
             {
                 break;
+            }
+
+            if (sample.PTS != sample.DTS)
+            {
+                sawCompositionOffset = true;
             }
 
             List<ReadOnlyMemory<byte>> units;
@@ -149,8 +158,25 @@ internal static class Mp4MediaReader
                 break;
             }
 
-            // Pace by real fps: container DefaultSampleDuration is unreliable on many recorder MP4s.
-            var dueAt = frameIndex * frameSeconds - PacingLeadSeconds;
+            if (units.Count == 0)
+            {
+                continue;
+            }
+
+            var hasIdr = units.Any(static u => u.Length > 0 && (u.Span[0] & 0x1F) == 5);
+            if (waitingForIdr)
+            {
+                if (!hasIdr && !sample.IsRandomAccessPoint)
+                {
+                    continue;
+                }
+
+                waitingForIdr = false;
+            }
+
+            // Pace on DTS (decode order). PTS can go backwards with B-frames.
+            var decodeSeconds = (double)sample.DTS / sourceTimescale;
+            var dueAt = decodeSeconds - PacingLeadSeconds;
             while (clock.Elapsed.TotalSeconds < dueAt)
             {
                 var waitMs = (int)Math.Ceiling((dueAt - clock.Elapsed.TotalSeconds) * 1000);
@@ -162,23 +188,66 @@ internal static class Mp4MediaReader
                 await Task.Delay(Math.Min(waitMs, 15), cancellationToken).ConfigureAwait(false);
             }
 
-            var rtpPts = (long)Math.Round(frameIndex * rtpStep);
-            if (lastRtpPts >= 0 && rtpPts <= lastRtpPts)
+            if (hasIdr || sample.IsRandomAccessPoint)
+            {
+                units = EnsureParameterSets(units, sps, pps);
+            }
+
+            // RTP timestamp must be PTS so presentation order stays correct with B-frames.
+            var rtpPts = (long)Math.Round((double)sample.PTS * RtpClock / sourceTimescale);
+            if (fedAny && rtpPts == lastRtpPts)
             {
                 rtpPts = lastRtpPts + (long)Math.Round(rtpStep);
             }
 
             rtspTrack.FeedInRawSamples(unchecked(rtpBaseTime + (uint)rtpPts), units);
             lastRtpPts = rtpPts;
-            frameIndex++;
+            fedAny = true;
         }
 
-        if (frameIndex == 0)
+        if (sawCompositionOffset)
+        {
+            log?.Invoke("检测到 B 帧/重组时间戳。Web/WASM 播放器若仍花屏，请勾选「兼容模式」。");
+        }
+
+        if (!fedAny)
         {
             return rtpBaseTime;
         }
 
-        return unchecked(rtpBaseTime + (uint)lastRtpPts + (uint)Math.Round(rtpStep));
+        return unchecked(rtpBaseTime + (uint)lastRtpPts + (uint)Math.Round(frameSeconds * RtpClock));
+    }
+
+    private static List<ReadOnlyMemory<byte>> EnsureParameterSets(
+        List<ReadOnlyMemory<byte>> units,
+        byte[]? sps,
+        byte[]? pps)
+    {
+        if (sps == null || pps == null || sps.Length == 0 || pps.Length == 0)
+        {
+            return units;
+        }
+
+        var hasSps = units.Any(static u => u.Length > 0 && (u.Span[0] & 0x1F) == 7);
+        var hasPps = units.Any(static u => u.Length > 0 && (u.Span[0] & 0x1F) == 8);
+        if (hasSps && hasPps)
+        {
+            return units;
+        }
+
+        var merged = new List<ReadOnlyMemory<byte>>(units.Count + 2);
+        if (!hasSps)
+        {
+            merged.Add(sps);
+        }
+
+        if (!hasPps)
+        {
+            merged.Add(pps);
+        }
+
+        merged.AddRange(units);
+        return merged;
     }
 
     private static bool IsEndOfMedia(Exception ex)
@@ -194,7 +263,6 @@ internal static class Mp4MediaReader
 
     private static double PickFrameRate(double? probed, double? table, double? stts)
     {
-        // Prefer ffprobe avg_frame_rate (matches VLC). Then measured sample DTS. Last: stts/SPS.
         foreach (var candidate in new[] { probed, table, stts })
         {
             if (candidate is > 0.5 and < 120)
@@ -230,9 +298,6 @@ internal static class Mp4MediaReader
         return 1.0 / seconds;
     }
 
-    /// <summary>
-    /// Opens the file independently so FPS probing cannot leave the play reader at EOF.
-    /// </summary>
     private static double? TryMeasureFpsFromFile(string path, uint timescale)
     {
         if (timescale == 0)

@@ -87,12 +87,15 @@ internal static class AnnexBNalReader
     /// <summary>
     /// Pumps Annex-B NALs using a fixed RTP step derived from the source fps.
     /// FFmpeg -re already paces the pipe; timestamps must follow source frame rate.
+    /// When <paramref name="syncParameterSets"/> is true, SPS/PPS from this pipe
+    /// replace the track parameter sets before any VCL is sent (avoids SDP mismatch).
     /// </summary>
     public static async Task<uint> PumpToTrackAsync(
         Stream stream,
         H264Track track,
         uint rtpBaseTime,
         double frameRate,
+        bool syncParameterSets,
         CancellationToken cancellationToken)
     {
         if (frameRate < 0.5 || frameRate > 120)
@@ -104,13 +107,41 @@ internal static class AnnexBNalReader
         var accessUnit = new List<byte[]>();
         uint timestamp = rtpBaseTime;
         var fedAny = false;
+        byte[]? sps = null;
+        byte[]? pps = null;
+        var parameterSetsSynced = !syncParameterSets;
 
         await foreach (var nal in ReadNalsAsync(stream, cancellationToken).ConfigureAwait(false))
         {
             var type = nal[0] & 0x1F;
+            if (syncParameterSets)
+            {
+                if (type == 7)
+                {
+                    sps = nal;
+                }
+                else if (type == 8)
+                {
+                    pps = nal;
+                }
+
+                if (!parameterSetsSynced && sps != null && pps != null)
+                {
+                    track.SetParameterSets(sps, pps);
+                    parameterSetsSynced = true;
+                }
+            }
+
             accessUnit.Add(nal);
             if (type is < 1 or > 5)
             {
+                continue;
+            }
+
+            if (syncParameterSets && !parameterSetsSynced)
+            {
+                // Wait until SPS/PPS are known; drop early VCL from a broken head.
+                accessUnit.Clear();
                 continue;
             }
 
@@ -123,7 +154,12 @@ internal static class AnnexBNalReader
         return fedAny ? timestamp : rtpBaseTime;
     }
 
-    public static Process StartFfmpeg(string ffmpegPath, string inputFile, bool realtime, double frameRate)
+    public static Process StartFfmpeg(
+        string ffmpegPath,
+        string inputFile,
+        bool realtime,
+        double frameRate,
+        bool compatible = false)
     {
         if (frameRate < 0.5 || frameRate > 120)
         {
@@ -133,10 +169,14 @@ internal static class AnnexBNalReader
         var fpsText = frameRate.ToString("0.###", CultureInfo.InvariantCulture);
         var gop = Math.Max(1, (int)Math.Round(frameRate));
         var re = realtime ? "-re " : string.Empty;
-        // Keep source frame rate: -r on output + fps_mode cfr avoids encoder inventing a different rate.
+        // Compatible mode: baseline, fixed GOP, repeat SPS/PPS for mid-stream join / WASM players.
+        var compatibleOpts = compatible
+            ? "-profile:v baseline -level 4.1 -sc_threshold 0 -x264-params repeat-headers=1 "
+            : string.Empty;
+        // Keep source frame rate: -r on output avoids encoder inventing a different rate.
         var args =
             $"-hide_banner -loglevel error {re}-i \"{inputFile}\" -an -c:v libx264 -preset ultrafast -tune zerolatency -bf 0 " +
-            $"-pix_fmt yuv420p -r {fpsText} -g {gop} -keyint_min {gop} -f h264 pipe:1";
+            $"{compatibleOpts}-pix_fmt yuv420p -r {fpsText} -g {gop} -keyint_min {gop} -f h264 pipe:1";
 
         var startInfo = new ProcessStartInfo
         {

@@ -40,7 +40,7 @@ public sealed class RtspPlaylistServer : IAsyncDisposable
         }
 
         _rtpBaseTime = (uint)Random.Shared.Next();
-        _videoTrack = CreateTrack(files[0]);
+        _videoTrack = CreateTrack(ResolvePlayPath(files[0]));
 
         var user = _config.EnableAuthentication ? _config.UserName : string.Empty;
         var password = _config.EnableAuthentication ? _config.Password : string.Empty;
@@ -147,17 +147,36 @@ public sealed class RtspPlaylistServer : IAsyncDisposable
 
     private async Task PlayFileAsync(string file, CancellationToken cancellationToken)
     {
+        var playPath = ResolvePlayPath(file);
+
+        // Compatible cache is already a clean H264 MP4 — always direct-play it.
+        if (_config.CompatibleStreaming && Mp4MediaReader.IsMp4Family(playPath) && _videoTrack != null)
+        {
+            _log($"兼容模式直推缓存: {Path.GetFileName(playPath)}");
+            _rtpBaseTime = await Mp4MediaReader
+                .PlayAsync(playPath, _videoTrack, _rtpBaseTime, _log, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
         if (_videoTrack is H264Track h264 && ShouldUseFfmpeg(file))
         {
             var ffmpeg = FfmpegLocator.Find()
                 ?? throw new InvalidOperationException("播放 AVI 或转码需要 FFmpeg，请安装并加入 PATH。");
             var fps = FfmpegLocator.TryProbeFrameRate(file) ?? 25;
             _log($"FFmpeg 推流按源帧率 {fps:0.##} fps");
-            using var process = AnnexBNalReader.StartFfmpeg(ffmpeg, file, realtime: true, fps);
+            using var process = AnnexBNalReader.StartFfmpeg(ffmpeg, file, realtime: true, fps, compatible: false);
             try
             {
+                // Sync SPS/PPS from THIS encode session before sending VCL NALs.
                 _rtpBaseTime = await AnnexBNalReader
-                    .PumpToTrackAsync(process.StandardOutput.BaseStream, h264, _rtpBaseTime, fps, cancellationToken)
+                    .PumpToTrackAsync(
+                        process.StandardOutput.BaseStream,
+                        h264,
+                        _rtpBaseTime,
+                        fps,
+                        syncParameterSets: true,
+                        cancellationToken)
                     .ConfigureAwait(false);
             }
             finally
@@ -168,10 +187,10 @@ public sealed class RtspPlaylistServer : IAsyncDisposable
             return;
         }
 
-        if (Mp4MediaReader.IsMp4Family(file) && _videoTrack != null)
+        if (Mp4MediaReader.IsMp4Family(playPath) && _videoTrack != null)
         {
             _rtpBaseTime = await Mp4MediaReader
-                .PlayAsync(file, _videoTrack, _rtpBaseTime, _log, cancellationToken)
+                .PlayAsync(playPath, _videoTrack, _rtpBaseTime, _log, cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -179,13 +198,29 @@ public sealed class RtspPlaylistServer : IAsyncDisposable
         _log($"跳过不支持的文件: {file}");
     }
 
-    private ITrack CreateTrack(string firstFile)
+    private string ResolvePlayPath(string sourceFile)
+    {
+        if (!_config.CompatibleStreaming)
+        {
+            return sourceFile;
+        }
+
+        var fps = FfmpegLocator.TryProbeFrameRate(sourceFile) ?? 25;
+        return CompatibleMediaCache.GetOrCreate(sourceFile, fps, _log);
+    }
+
+    private ITrack CreateTrack(string firstPlayPath)
     {
         string? error = null;
-        if (Mp4MediaReader.IsMp4Family(firstFile) &&
-            Mp4MediaReader.TryCreateVideoTrack(firstFile, out var track, out error) &&
+        if (Mp4MediaReader.IsMp4Family(firstPlayPath) &&
+            Mp4MediaReader.TryCreateVideoTrack(firstPlayPath, out var track, out error) &&
             track != null)
         {
+            if (_config.CompatibleStreaming)
+            {
+                _log("兼容模式已开启：先转码缓存为无 B 帧短 GOP，再直推同一份码流。");
+            }
+
             return track;
         }
 
@@ -198,11 +233,15 @@ public sealed class RtspPlaylistServer : IAsyncDisposable
         if (ffmpeg == null)
         {
             throw new InvalidOperationException(
-                "无法解析该视频文件。请使用 H264/H265 的 MP4，或安装 FFmpeg 以支持 AVI 及其他编码。");
+                _config.CompatibleStreaming
+                    ? "兼容模式需要 FFmpeg，请安装并加入 PATH。"
+                    : "无法解析该视频文件。请使用 H264/H265 的 MP4，或安装 FFmpeg 以支持 AVI 及其他编码。");
         }
 
-        var fps = FfmpegLocator.TryProbeFrameRate(firstFile) ?? 25;
-        using var process = AnnexBNalReader.StartFfmpeg(ffmpeg, firstFile, realtime: false, fps);
+        // Non-compatible fallback for unreadable MP4 / AVI bootstrap SPS.
+        var sourceForProbe = firstPlayPath;
+        var fps = FfmpegLocator.TryProbeFrameRate(sourceForProbe) ?? 25;
+        using var process = AnnexBNalReader.StartFfmpeg(ffmpeg, sourceForProbe, realtime: false, fps, compatible: false);
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -220,6 +259,12 @@ public sealed class RtspPlaylistServer : IAsyncDisposable
 
     private bool ShouldUseFfmpeg(string file)
     {
+        // Compatible mode uses cached MP4 direct play, not live FFmpeg pipe.
+        if (_config.CompatibleStreaming)
+        {
+            return false;
+        }
+
         var ext = Path.GetExtension(file).ToLowerInvariant();
         if (ext is ".avi")
         {

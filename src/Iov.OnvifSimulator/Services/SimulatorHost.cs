@@ -98,5 +98,10 @@ public sealed class SimulatorHost : IAsyncDisposable
         {
             throw new InvalidOperationException("请至少选择一个有效的 MP4/AVI 视频文件。");
         }
+
+        if (Config.CompatibleStreaming && !FfmpegLocator.IsAvailable())
+        {
+            throw new InvalidOperationException("兼容模式需要本机安装 FFmpeg 并加入 PATH。");
+        }
     }
 }
